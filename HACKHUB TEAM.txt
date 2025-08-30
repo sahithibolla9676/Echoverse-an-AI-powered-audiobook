@@ -1,0 +1,264 @@
+# EchoVerse - AI Audiobook Creation System
+# Using IBM Granite 3.2-2B-Instruct for text rewriting and TTS for audio generation
+
+# Install required packages
+!pip install gradio transformers torch accelerate gtts pydub soundfile
+
+import gradio as gr
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from gtts import gTTS
+import io
+import tempfile
+import os
+from pydub import AudioSegment
+from pydub.effects import normalize
+import numpy as np
+import soundfile as sf
+
+# Initialize the IBM Granite model
+class EchoVerseSystem:
+    def __init__(self):
+        self.model_name = "ibm-granite/granite-3.2-2b-instruct"
+        print("Loading IBM Granite model...")
+        
+        # Load tokenizer and model
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            self.model_name,
+            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            device_map="auto" if torch.cuda.is_available() else None
+        )
+        
+        # Set pad token if not exists
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+            
+        print("Model loaded successfully!")
+    
+    def rewrite_text_with_tone(self, original_text, tone):
+        """Rewrite text with specified tone using prompt chaining"""
+        
+        # Define tone-specific prompts
+        tone_prompts = {
+            "Neutral": "Rewrite the following text in a clear, neutral, and professional tone while maintaining all the original meaning and key information:",
+            "Suspenseful": "Rewrite the following text with a suspenseful and dramatic tone, adding tension and intrigue while preserving the original meaning:",
+            "Inspiring": "Rewrite the following text with an inspiring and motivational tone, making it uplifting and empowering while keeping the original meaning intact:"
+        }
+        
+        # Create the prompt
+        system_prompt = f"""You are an expert writer specializing in tone adaptation. {tone_prompts[tone]}
+
+Original text: {original_text}
+
+Rewritten text:"""
+        
+        # Tokenize and generate
+        inputs = self.tokenizer(system_prompt, return_tensors="pt", truncation=True, max_length=1024)
+        
+        if torch.cuda.is_available():
+            inputs = {k: v.cuda() for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=512,
+                temperature=0.7,
+                do_sample=True,
+                pad_token_id=self.tokenizer.eos_token_id,
+                eos_token_id=self.tokenizer.eos_token_id
+            )
+        
+        # Decode the response
+        generated_text = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+        
+        # Extract only the rewritten portion
+        rewritten = generated_text[len(system_prompt):].strip()
+        
+        return rewritten
+    
+    def text_to_speech(self, text, voice_speed='normal'):
+        """Convert text to speech using gTTS"""
+        try:
+            # Create gTTS object
+            tts = gTTS(text=text, lang='en', slow=(voice_speed == 'slow'))
+            
+            # Create temporary file
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as tmp_file:
+                tts.save(tmp_file.name)
+                return tmp_file.name
+                
+        except Exception as e:
+            print(f"TTS Error: {str(e)}")
+            return None
+
+# Initialize the system
+echo_system = EchoVerseSystem()
+
+def process_text_input(text_input, uploaded_file):
+    """Process either pasted text or uploaded file"""
+    if uploaded_file is not None:
+        # Read uploaded file
+        content = uploaded_file.decode('utf-8')
+        return content
+    elif text_input.strip():
+        return text_input
+    else:
+        return "Please provide text input or upload a .txt file."
+
+def generate_audiobook(text_input, uploaded_file, tone, voice_speed):
+    """Main function to generate audiobook"""
+    try:
+        # Get text content
+        original_text = process_text_input(text_input, uploaded_file)
+        
+        if not original_text or original_text == "Please provide text input or upload a .txt file.":
+            return original_text, "Please provide valid text input.", None
+        
+        # Rewrite text with selected tone
+        print(f"Rewriting text with {tone} tone...")
+        rewritten_text = echo_system.rewrite_text_with_tone(original_text, tone)
+        
+        # Generate audio from rewritten text
+        print("Generating audio...")
+        audio_file = echo_system.text_to_speech(rewritten_text, voice_speed)
+        
+        if audio_file:
+            return original_text, rewritten_text, audio_file
+        else:
+            return original_text, rewritten_text, None
+            
+    except Exception as e:
+        error_msg = f"Error processing request: {str(e)}"
+        print(error_msg)
+        return original_text if 'original_text' in locals() else "", error_msg, None
+
+# Create Gradio interface
+def create_interface():
+    with gr.Blocks(
+        title="EchoVerse - AI Audiobook Creator",
+        theme=gr.themes.Soft(),
+        css="""
+        .main-header {
+            text-align: center;
+            background: linear-gradient(45deg, #667eea 0%, #764ba2 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-size: 2.5em;
+            font-weight: bold;
+            margin-bottom: 20px;
+        }
+        .description {
+            text-align: center;
+            color: #666;
+            margin-bottom: 30px;
+            font-size: 1.1em;
+        }
+        """
+    ) as app:
+        
+        gr.HTML('<h1 class="main-header">🎧 EchoVerse</h1>')
+        gr.HTML('<p class="description">Transform your text into expressive audiobooks with AI-powered tone adaptation</p>')
+        
+        with gr.Row():
+            with gr.Column(scale=1):
+                gr.Markdown("### 📝 Input Your Content")
+                
+                text_input = gr.Textbox(
+                    label="Paste your text here",
+                    placeholder="Enter the text you want to convert to an audiobook...",
+                    lines=8,
+                    max_lines=15
+                )
+                
+                file_input = gr.File(
+                    label="Or upload a .txt file",
+                    file_types=[".txt"],
+                    type="binary"
+                )
+                
+                gr.Markdown("### ⚙️ Customization Options")
+                
+                tone_selector = gr.Radio(
+                    choices=["Neutral", "Suspenseful", "Inspiring"],
+                    label="Select Tone",
+                    value="Neutral",
+                    info="Choose how you want your text to be rewritten"
+                )
+                
+                voice_speed = gr.Radio(
+                    choices=["normal", "slow"],
+                    label="Voice Speed",
+                    value="normal",
+                    info="Select audio playback speed"
+                )
+                
+                generate_btn = gr.Button("🎵 Generate Audiobook", variant="primary", size="lg")
+            
+            with gr.Column(scale=1):
+                gr.Markdown("### 📖 Original Text")
+                original_display = gr.Textbox(
+                    label="Your original content",
+                    lines=6,
+                    interactive=False
+                )
+                
+                gr.Markdown("### ✨ AI-Enhanced Text")
+                rewritten_display = gr.Textbox(
+                    label="Tone-adapted version",
+                    lines=8,
+                    interactive=False
+                )
+                
+                gr.Markdown("### 🎧 Generated Audiobook")
+                audio_output = gr.Audio(
+                    label="Your audiobook",
+                    type="filepath"
+                )
+        
+        # Add examples
+        gr.Markdown("### 📚 Try These Examples")
+        gr.Examples(
+            examples=[
+                ["The sun was setting over the mountains, casting long shadows across the valley. Birds were returning to their nests, and a gentle breeze rustled through the trees.", "Inspiring"],
+                ["The old house stood at the end of the street, its windows dark and empty. No one had lived there for years, yet sometimes neighbors reported seeing lights moving inside.", "Suspenseful"],
+                ["Artificial intelligence is transforming how we work and live. Machine learning algorithms can process vast amounts of data to identify patterns and make predictions.", "Neutral"]
+            ],
+            inputs=[text_input, tone_selector],
+            label="Click an example to try it out"
+        )
+        
+        # Connect the generate button
+        generate_btn.click(
+            fn=generate_audiobook,
+            inputs=[text_input, file_input, tone_selector, voice_speed],
+            outputs=[original_display, rewritten_display, audio_output],
+            show_progress=True
+        )
+        
+        # Add footer info
+        gr.Markdown("""
+        ---
+        ### About EchoVerse
+        - **AI Model**: IBM Granite 3.2-2B-Instruct for intelligent text rewriting
+        - **Text-to-Speech**: Google Text-to-Speech for natural audio generation
+        - **Accessibility**: Designed for students, professionals, and visually impaired users
+        - **Privacy**: All processing happens in your session - no data is stored
+        """)
+    
+    return app
+
+# Launch the application
+if __name__ == "__main__":
+    # Create and launch the interface
+    app = create_interface()
+    app.launch(
+        share=True,
+        debug=True,
+        inbrowser=True,
+        server_name="0.0.0.0",
+        server_port=7860
+    )
+    
+    print("🎧 EchoVerse is ready!")
+    print("Upload text or paste content, select your tone, and generate your audiobook!")
